@@ -9985,6 +9985,15 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         latestRunId: runId,
       });
 
+      yield* projectionStore.getLimitRecoveryWakeAt(now).pipe(Effect.withTracer(tracer));
+      const wake = statements.find((query) => query.includes("AS snooze_ms"));
+      assert.isDefined(wake);
+      const wakePlan = yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${wake}`);
+      assert.include(
+        wakePlan.map((row) => row.detail).join("\n"),
+        "orchestration_v2_projection_turn_items_usage_limit_idx",
+      );
+
       for (const marker of ["AS blocking_failure_payload_json", "AS failure_payload_json"]) {
         const statement = statements.find((query) => query.includes(marker));
         assert.isDefined(statement, marker);
