@@ -10,7 +10,7 @@ import type {
 } from "@t3tools/contracts";
 
 import { EMPTY_TOTALS, type UsageRecord } from "@t3tools/provider-core/server/usage";
-import { cacheSavingsUsd, lookupRate, priceUsage, type RateTable } from "./usagePricing.ts";
+import { lookupRate, priceUsage, type RateTable } from "./usagePricing.ts";
 
 // en-CA gives ISO-ordered parts in the requested zone; Date getters are host-local.
 function makeDayFormatter(timeZone: string): (timestampMs: number) => string {
@@ -234,14 +234,14 @@ function smallestGrokCopy(held: UsageRecord, copy: UsageRecord): UsageRecord {
 
 interface Contribution {
   record: UsageRecord;
-  /** Null when the first copy fell outside the window. */
-  readonly bucket: MutableBucket | null;
+  readonly bucket: MutableBucket;
 }
 
 /** Deduplicates across the whole scan; Claude copies records into resumed/forked transcripts. */
 export class UsageAggregator {
   readonly #buckets = new Map<string, MutableBucket>();
-  readonly #seen = new Map<string, Contribution>();
+  // Null claims an out-of-window key without retaining a contribution for it.
+  readonly #seen = new Map<string, Contribution | null>();
   readonly #toDay: (timestampMs: number) => string;
   readonly #hourlyWindow: { readonly sinceTimeMs: number; readonly untilTimeMs: number } | null;
   readonly #options: AggregateOptions;
@@ -274,55 +274,49 @@ export class UsageAggregator {
 
   add(input: UsageRecord, sourcePath?: string): boolean {
     if (!keepsUsageRecord(this.#options.modelFilter, input)) return false;
-    const record = this.#mapModel(input);
-    if (record.dedupeKey !== null) {
-      const held = this.#seen.get(record.dedupeKey);
+    const key = input.dedupeKey;
+    if (key !== null) {
+      const held = this.#seen.get(key);
       if (held !== undefined) {
         this.#duplicatesDropped += 1;
-        if (held.bucket !== null) {
+        if (held !== null) {
           held.record =
-            record.provider === "grok"
-              ? smallestGrokCopy(held.record, record)
-              : mergeUsageCopies(held.record, record);
+            input.provider === "grok"
+              ? smallestGrokCopy(held.record, input)
+              : mergeUsageCopies(held.record, input);
         }
         return false;
       }
     }
 
-    const bucket = this.#placeInWindow(record, sourcePath ?? "");
-    if (record.dedupeKey !== null) this.#seen.set(record.dedupeKey, { record, bucket });
-    if (bucket === null) {
+    const day = this.#dayInWindow(input.timestampMs);
+    if (day === null) {
+      if (key !== null) this.#seen.set(key, null);
       this.#outOfWindow += 1;
       return false;
     }
+    const record = this.#mapModel(input);
+    const hourIndex =
+      this.#hourlyWindow === null
+        ? -1
+        : Math.floor((record.timestampMs - this.#hourlyWindow.sinceTimeMs) / HOUR_MS);
+    const bucket = this.#bucketFor(day, hourIndex, record.provider, record.model, sourcePath ?? "");
+    if (key !== null) this.#seen.set(key, { record, bucket });
     // Keyed usage is counted in finish(), once all its copies are merged.
     if (record.dedupeKey === null) this.#accumulate(bucket, record);
     if (record.sessionId.length > 0) bucket.sessions.add(record.sessionId);
     return true;
   }
 
-  #placeInWindow(record: UsageRecord, source: string): MutableBucket | null {
-    if (
-      this.#hourlyWindow !== null &&
-      (record.timestampMs < this.#hourlyWindow.sinceTimeMs ||
-        record.timestampMs >= this.#hourlyWindow.untilTimeMs)
-    ) {
-      return null;
+  #dayInWindow(timestampMs: number): string | null {
+    const window = this.#hourlyWindow;
+    if (window !== null) {
+      return timestampMs >= window.sinceTimeMs && timestampMs < window.untilTimeMs
+        ? this.#toDay(timestampMs)
+        : null;
     }
-
-    const day = this.#toDay(record.timestampMs);
-    if (
-      this.#hourlyWindow === null &&
-      (day < this.#options.sinceDay || day > this.#options.untilDay)
-    ) {
-      return null;
-    }
-
-    const hourIndex =
-      this.#hourlyWindow === null
-        ? -1
-        : Math.floor((record.timestampMs - this.#hourlyWindow.sinceTimeMs) / HOUR_MS);
-    return this.#bucketFor(day, hourIndex, record.provider, record.model, source);
+    const day = this.#toDay(timestampMs);
+    return day >= this.#options.sinceDay && day <= this.#options.untilDay ? day : null;
   }
 
   #accumulate(bucket: MutableBucket, record: UsageRecord): void {
@@ -351,11 +345,7 @@ export class UsageAggregator {
     if (record.speed === "fast") bucket.fastCostUsd += priced.costUsd;
     if (record.speed === "ultrafast") bucket.ultrafastCostUsd += priced.costUsd;
     bucket.speedPremiumUsd += priced.speedPremiumUsd;
-    bucket.cacheSavingsUsd += cacheSavingsUsd(
-      this.#options.rates,
-      record,
-      this.#options.priceOverrides,
-    );
+    bucket.cacheSavingsUsd += priced.cacheSavingsUsd;
     bucket.records += 1;
     if (priced.costSource === "unpriced") {
       bucket.unpricedRecords += 1;
@@ -426,8 +416,8 @@ export class UsageAggregator {
   }
 
   finish(): AggregateResult {
-    for (const { record, bucket } of this.#seen.values()) {
-      if (bucket !== null) this.#accumulate(bucket, record);
+    for (const held of this.#seen.values()) {
+      if (held !== null) this.#accumulate(held.bucket, held.record);
     }
     this.#seen.clear();
     const buckets: UsageBucket[] = [];

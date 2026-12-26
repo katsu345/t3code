@@ -168,10 +168,31 @@ describe("UsageAggregator", () => {
   });
 
   it("does not count a key whose first copy fell outside the window", () => {
-    const result = aggregate([
-      record({ dedupeKey: "msg_1:", timestampMs: Date.parse("2026-07-01T12:00:00Z") }),
-      record({ dedupeKey: "msg_1:", totals: { ...record().totals, outputTokens: 500 } }),
-    ]);
+    const aggregator = new UsageAggregator({
+      timeZone: "UTC",
+      sinceDay: "2026-08-01",
+      untilDay: "2026-08-31",
+      rates,
+      modelAliases: resolveModelAliases({ preview: "unlisted" }),
+      rateModel: () => {
+        throw new Error("Excluded copies must not resolve provider pricing");
+      },
+    });
+    aggregator.add(
+      record({
+        model: "preview",
+        dedupeKey: "msg_1:",
+        timestampMs: Date.parse("2026-07-01T12:00:00Z"),
+      }),
+    );
+    aggregator.add(
+      record({
+        model: "preview",
+        dedupeKey: "msg_1:",
+        totals: { ...record().totals, outputTokens: 500 },
+      }),
+    );
+    const result = aggregator.finish();
 
     expect(result.duplicatesDropped).toBe(1);
     expect(result.outOfWindow).toBe(1);
