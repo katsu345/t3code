@@ -348,6 +348,7 @@ function recordRate(table: RateTable, record: PricedRecord): ModelRate | null {
 }
 
 export interface PricedUsage {
+  readonly cacheSavingsUsd: number;
   readonly costUsd: number;
   readonly costSource: UsageCostSource;
   readonly categoryCostUsd: UsageCategoryCost | null;
@@ -383,7 +384,12 @@ export function priceUsage(
     override === undefined && reportedCostUsd !== null && Number.isFinite(reportedCostUsd)
       ? reportedCostUsd
       : null;
-  const unsplit = (costUsd: number, costSource: UsageCostSource): PricedUsage => ({
+  const unsplit = (
+    costUsd: number,
+    costSource: UsageCostSource,
+    cacheSavingsUsd = 0,
+  ): PricedUsage => ({
+    cacheSavingsUsd,
     costUsd,
     costSource,
     categoryCostUsd: null,
@@ -394,9 +400,13 @@ export function priceUsage(
     return reported === null ? unsplit(0, "unpriced") : unsplit(reported, "providerReported");
   }
 
-  const listCost = costByCategory(record, ratesAt(rate, record.speed, totals, record.modelCalls));
+  const rates = ratesAt(rate, record.speed, totals, record.modelCalls);
+  const cacheSavingsUsd =
+    totals.cachedInputTokens * (rates.inputCostPerToken - rates.cacheReadCostPerToken);
+  const listCost = costByCategory(record, rates);
   const listCostUsd = sumCategories(listCost);
-  if (reported !== null && listCostUsd <= 0) return unsplit(reported, "providerReported");
+  if (reported !== null && listCostUsd <= 0)
+    return unsplit(reported, "providerReported", cacheSavingsUsd);
   const premiumUsd =
     record.speed === "standard"
       ? 0
@@ -404,6 +414,7 @@ export function priceUsage(
         sumCategories(costByCategory(record, ratesAt(rate, "standard", totals, record.modelCalls)));
   const scale = reported === null ? 1 : reported / listCostUsd;
   return {
+    cacheSavingsUsd,
     costUsd: reported ?? listCostUsd,
     costSource: reported === null ? "modelPriced" : "providerReported",
     categoryCostUsd: {
@@ -414,15 +425,4 @@ export function priceUsage(
     },
     speedPremiumUsd: premiumUsd * scale,
   };
-}
-
-export function cacheSavingsUsd(
-  table: RateTable,
-  record: PricedRecord,
-  overrides?: RateTable,
-): number {
-  const rate = overrides?.get(record.model.trim()) ?? recordRate(table, record);
-  if (rate === null) return 0;
-  const rates = ratesAt(rate, record.speed, record.totals, record.modelCalls);
-  return record.totals.cachedInputTokens * (rates.inputCostPerToken - rates.cacheReadCostPerToken);
 }
